@@ -14,10 +14,8 @@ const CLIENT_SECRET = process.env.TTLOCK_CLIENT_SECRET;
 const REFRESH_THRESHOLD_DAYS = 11;
 const TOKEN_VALIDITY_DAYS = 90;
 
-// Fallback credentials (only used if refresh token fails)
-// TODO: Remove these after verifying refresh token flow works
-// const USERNAME = 'rashmi.agrawal0905@gmail.com';
-// const PASSWORD = 'Geet@@300322';
+// Refresh uses the refresh_token grant and needs only CLIENT_ID/CLIENT_SECRET.
+// Never reintroduce account username/password here.
 
 // Check if token needs refresh (using Google Sheets)
 async function checkTokenNeedsRefresh() {
@@ -99,19 +97,25 @@ function updateEnvFile(accessToken, refreshToken) {
 async function refreshToken() {
   console.log('🔄 Refreshing TTLock token using refresh token...');
 
-  let currentRefreshToken = process.env.TTLOCK_REFRESH_TOKEN;
+  // Sheet first. TTLock returns a NEW refresh token on every refresh and we
+  // save it to the sheet; the env var is a frozen snapshot that nothing updates.
+  // Reading env first would keep replaying an already-rotated refresh token.
+  let currentRefreshToken = null;
 
-  // Try to get refresh token from Google Sheets if not in env
-  if (!currentRefreshToken) {
-    try {
-      const tokens = await getTTLockTokens();
-      if (tokens && tokens.refreshToken) {
-        currentRefreshToken = tokens.refreshToken;
-        console.log('📝 Using refresh token from Google Sheets');
-      }
-    } catch (error) {
-      console.log('⚠️  Could not load refresh token from Google Sheets');
+  try {
+    const tokens = await getTTLockTokens();
+    if (tokens && tokens.refreshToken) {
+      currentRefreshToken = tokens.refreshToken;
+      console.log('📝 Using refresh token from Google Sheets');
     }
+  } catch (error) {
+    console.log('⚠️  Could not load refresh token from Google Sheets:', error.message);
+  }
+
+  // Env var is the emergency fallback only.
+  if (!currentRefreshToken && process.env.TTLOCK_REFRESH_TOKEN) {
+    currentRefreshToken = process.env.TTLOCK_REFRESH_TOKEN;
+    console.log('📝 Falling back to TTLOCK_REFRESH_TOKEN env var (snapshot - may be stale)');
   }
 
   if (!currentRefreshToken) {
@@ -146,8 +150,19 @@ async function refreshToken() {
       console.log('✅ TTLock token refreshed successfully (using refresh token)');
       console.log('🔑 New token preview: ' + access_token.substring(0, 15) + '...');
 
+      // Drop the integration module's cached token so in-flight requests pick
+      // up the new one immediately, rather than waiting for a redeploy.
+      // Required lazily to keep the module load order independent.
+      try {
+        require('./ttlock-integration').clearTokenCache();
+      } catch (error) {
+        console.log('⚠️  Could not clear TTLock token cache:', error.message);
+      }
+
       if (sheetSaved) {
-        console.log('✅ Tokens saved to Google Sheets (Railway will auto-sync)');
+        // The bot reads tokens from the sheet at runtime. Railway's own
+        // variables are NOT updated by this - nothing writes back to Railway.
+        console.log('✅ Tokens saved to Google Sheets (bot reads them from there at runtime)');
       } else {
         console.log('⚠️  Google Sheets update failed. Update Railway manually:');
         console.log('   railway variables --set TTLOCK_ACCESS_TOKEN="' + access_token + '"');

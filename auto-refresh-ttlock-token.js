@@ -15,9 +15,8 @@ const CLIENT_SECRET = process.env.TTLOCK_CLIENT_SECRET;
 const CURRENT_TOKEN = process.env.TTLOCK_ACCESS_TOKEN;
 const CURRENT_REFRESH_TOKEN = process.env.TTLOCK_REFRESH_TOKEN;
 
-// Fallback credentials (commented out - using refresh token instead)
-// const USERNAME = 'rashmi.agrawal0905@gmail.com';
-// const PASSWORD = 'Geet@@300322';
+// Refresh uses the refresh_token grant and needs only CLIENT_ID/CLIENT_SECRET.
+// Never reintroduce account username/password here.
 
 // Token refresh threshold: refresh if token expires in less than 11 days
 const REFRESH_THRESHOLD_DAYS = 11;

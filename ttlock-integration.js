@@ -13,9 +13,89 @@ const { toSheetFormat, fromSheetFormat, getISTTime, convertToTimestamp } = requi
 const TTLOCK_API_BASE = 'https://euapi.ttlock.com'; // Your working region
 const CLIENT_ID = process.env.TTLOCK_CLIENT_ID;
 
-// Token will be loaded from Google Sheets on first API call
+// Token is loaded from Google Sheets, which is the source of truth: the
+// auto-refresh writes there, and nothing ever writes back to Railway.
+// TOKEN_CACHE_TTL_MS bounds how long a running process can keep serving a token
+// that has since been rotated in the sheet - Railway containers run for weeks
+// between deploys, so an un-expiring cache would go stale mid-lifetime.
 let ACCESS_TOKEN = null;
 let REFRESH_TOKEN = null;
+let TOKEN_LOADED_AT = 0;
+
+// Re-read the sheet at most hourly. Overridable so the staleness window can be
+// tuned without a code change, and so tests can exercise the expiry branch.
+const TOKEN_CACHE_TTL_MS = Number(process.env.TTLOCK_TOKEN_CACHE_TTL_MS) || 60 * 60 * 1000;
+const SHEET_READ_ATTEMPTS = 2;
+const SHEET_RETRY_DELAY_MS = 750;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Drop the cache so the next call re-reads the sheet. Called after a refresh
+// writes a new token, so a long-lived process picks it up without a redeploy.
+function clearTokenCache() {
+  ACCESS_TOKEN = null;
+  REFRESH_TOKEN = null;
+  TOKEN_LOADED_AT = 0;
+  console.log('🧹 TTLock token cache cleared - next call will re-read the sheet');
+}
+
+// Read the sheet, retrying transient failures. A single Sheets read that gets
+// throttled (60 reads/min/user) used to be enough to fail a whole booking.
+async function readTokensFromSheet() {
+  for (let attempt = 1; attempt <= SHEET_READ_ATTEMPTS; attempt++) {
+    try {
+      const tokens = await getTTLockTokens();
+      if (tokens && tokens.accessToken) return tokens;
+      console.log(`⚠️  Sheet returned no TTLock token (attempt ${attempt}/${SHEET_READ_ATTEMPTS})`);
+    } catch (error) {
+      console.log(`⚠️  Sheet read failed (attempt ${attempt}/${SHEET_READ_ATTEMPTS}):`, error.message);
+    }
+    if (attempt < SHEET_READ_ATTEMPTS) await sleep(SHEET_RETRY_DELAY_MS);
+  }
+  return null;
+}
+
+// Resolve a usable token, in descending order of trustworthiness:
+//   1. the cached value, while still inside its TTL
+//   2. the sheet - source of truth, kept current by the auto-refresh
+//   3. the last token that actually worked, even if the TTL has lapsed
+//   4. env vars - an emergency snapshot only; nothing keeps these up to date
+async function loadTTLockTokens() {
+  if (ACCESS_TOKEN && (Date.now() - TOKEN_LOADED_AT) < TOKEN_CACHE_TTL_MS) {
+    return { accessToken: ACCESS_TOKEN, refreshToken: REFRESH_TOKEN };
+  }
+
+  const tokens = await readTokensFromSheet();
+
+  if (tokens) {
+    const rotated = ACCESS_TOKEN && ACCESS_TOKEN !== tokens.accessToken;
+    ACCESS_TOKEN = tokens.accessToken;
+    REFRESH_TOKEN = tokens.refreshToken;
+    TOKEN_LOADED_AT = Date.now();
+    console.log(rotated
+      ? '🔄 TTLock token rotated - picked up the new value from the sheet'
+      : '✅ TTLock tokens loaded from Google Sheets');
+    return { accessToken: ACCESS_TOKEN, refreshToken: REFRESH_TOKEN };
+  }
+
+  // Sheet unavailable. Keep using the last token that actually worked rather
+  // than falling through to a snapshot that nothing keeps current.
+  if (ACCESS_TOKEN) {
+    console.log('⚠️  Sheet unreachable - reusing last known-good TTLock token');
+    return { accessToken: ACCESS_TOKEN, refreshToken: REFRESH_TOKEN };
+  }
+
+  if (process.env.TTLOCK_ACCESS_TOKEN) {
+    console.log('📝 Sheet unreachable and nothing cached - using env var snapshot');
+    ACCESS_TOKEN = process.env.TTLOCK_ACCESS_TOKEN;
+    REFRESH_TOKEN = process.env.TTLOCK_REFRESH_TOKEN || null;
+    TOKEN_LOADED_AT = Date.now();
+    return { accessToken: ACCESS_TOKEN, refreshToken: REFRESH_TOKEN };
+  }
+
+  console.error('❌ No TTLock access token available from sheet, cache, or env');
+  return { accessToken: null, refreshToken: null };
+}
 
 // Fallback API regions if primary fails
 const FALLBACK_REGIONS = [
@@ -23,42 +103,24 @@ const FALLBACK_REGIONS = [
   'https://api.sciener.com'
 ];
 
-// Load tokens from Google Sheets (with fallback to env vars)
-async function loadTTLockTokens() {
-  if (ACCESS_TOKEN) {
-    // Already loaded
-    return { accessToken: ACCESS_TOKEN, refreshToken: REFRESH_TOKEN };
-  }
-
-  try {
-    console.log('🔍 Loading TTLock tokens from Google Sheets...');
-    const tokens = await getTTLockTokens();
-
-    if (tokens && tokens.accessToken) {
-      ACCESS_TOKEN = tokens.accessToken;
-      REFRESH_TOKEN = tokens.refreshToken;
-      console.log('✅ TTLock tokens loaded from Google Sheets');
-      return tokens;
-    }
-  } catch (error) {
-    console.log('⚠️  Failed to load tokens from Google Sheets:', error.message);
-  }
-
-  // Fallback to environment variables
-  console.log('📝 Falling back to environment variables for TTLock tokens');
-  ACCESS_TOKEN = process.env.TTLOCK_ACCESS_TOKEN;
-  REFRESH_TOKEN = process.env.TTLOCK_REFRESH_TOKEN;
-
-  return { accessToken: ACCESS_TOKEN, refreshToken: REFRESH_TOKEN };
-}
-
 // Helper function to make TTLock API calls with fallback
 async function makeTTLockRequest(endpoint, data = {}, retries = 2) {
   // Ensure tokens are loaded
-  await loadTTLockTokens();
+  const { accessToken } = await loadTTLockTokens();
+
+  // Without a token every region rejects the call before it reaches the lock.
+  // Fail fast with a message that names the cause, instead of spending three
+  // round-trips to arrive at a generic "all regions failed".
+  if (!accessToken) {
+    const error = 'No TTLock access token available (sheet, cache and env all empty)';
+    console.error(`❌ ${error}`);
+    logError('TTLock', '', `${endpoint}: ${error}`);
+    return { success: false, error, errcode: null };
+  }
+
   const payload = {
     clientId: CLIENT_ID,
-    accessToken: ACCESS_TOKEN,
+    accessToken,
     date: Date.now(),
     ...data
   };
@@ -68,6 +130,12 @@ async function makeTTLockRequest(endpoint, data = {}, retries = 2) {
 
   // Try primary region first, then fallbacks
   const regionsToTry = [TTLOCK_API_BASE, ...FALLBACK_REGIONS];
+
+  // Collect each region's real reason. The previous version discarded these and
+  // logged only "All regions failed", which made an expired token, a missing
+  // token and a bad lock id indistinguishable in the error sheet.
+  const failures = [];
+  let lastErrcode = null;
 
   for (const apiBase of regionsToTry) {
     try {
@@ -83,24 +151,35 @@ async function makeTTLockRequest(endpoint, data = {}, retries = 2) {
       if (response.data.errcode === 0 || !response.data.errcode) {
         console.log(`✅ TTLock API Success via ${apiBase}`);
         return { success: true, data: response.data, region: apiBase };
-      } else {
-        console.log(`⚠️ TTLock API Error from ${apiBase}:`, response.data.errmsg);
-        
-        // Try next region if available
-        continue;
+      }
+
+      const { errcode, errmsg } = response.data;
+      lastErrcode = errcode;
+      console.log(`⚠️ TTLock API Error from ${apiBase}: [${errcode}] ${errmsg}`);
+      failures.push(`${apiBase} [${errcode}] ${errmsg}`);
+
+      // 10003 is "invalid token" - an account-wide rejection, so the other
+      // regions would refuse the same token. Drop the cache so the next call
+      // re-reads the sheet (this self-heals a token rotated mid-process), and
+      // stop trying regions that cannot possibly succeed.
+      if (errcode === 10003) {
+        console.log('🔑 Token rejected - clearing cache so the next call re-reads the sheet');
+        clearTokenCache();
+        break;
       }
     } catch (error) {
       console.error(`❌ TTLock Request Failed for ${apiBase}:`, error.message);
-      // Try next region if available
-      continue;
+      failures.push(`${apiBase} request failed: ${error.message}`);
     }
   }
 
   // All regions failed
-   logError('TTLock', '', `All regions failed for endpoint: ${endpoint}`);
-  return { 
-    success: false, 
-    error: 'All TTLock API regions failed',
+  const detail = failures.join(' | ') || 'no response from any region';
+  logError('TTLock', '', `${endpoint} failed - ${detail}`);
+  return {
+    success: false,
+    error: detail,
+    errcode: lastErrcode,
     regions_tried: regionsToTry
   };
 }
@@ -315,10 +394,18 @@ async function handleBookingLockAccess(bookingData) {
 async function testTTLockConnection() {
   console.log('🧪 Testing TTLock API connection...');
 
-  if (!CLIENT_ID || !ACCESS_TOKEN) {
+  // Tokens load lazily, so resolve them before judging whether we have any.
+  // This used to test the module-level ACCESS_TOKEN directly, which is null
+  // until some other call populates it - as the first call it always reported
+  // "missing credentials" even when the sheet held a perfectly good token.
+  const { accessToken } = await loadTTLockTokens();
+
+  if (!CLIENT_ID || !accessToken) {
     return {
       success: false,
-      error: 'Missing TTLock API credentials in environment variables'
+      error: !CLIENT_ID
+        ? 'Missing TTLOCK_CLIENT_ID'
+        : 'No TTLock access token available (sheet, cache and env all empty)'
     };
   }
 
@@ -417,5 +504,6 @@ module.exports = {
   getDefaultPIN,
   testTTLockConnection,
   listLockPINs,
-  verifyLockAccess
+  verifyLockAccess,
+  clearTokenCache
 };

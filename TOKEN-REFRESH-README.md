@@ -16,16 +16,16 @@ TTLock access tokens expire after **90 days**. This system provides three ways t
 
 **Status: ✅ Already configured in your bot!**
 
-Your bot now automatically checks the token age every time it starts. If the token is within 7 days of expiration, it will automatically refresh.
+Your bot now automatically checks the token age every time it starts. If the token is 79+ days old (11 days before the 90-day expiry) it refreshes automatically. `index.js` also runs the same check every 10 days, so this does not depend on restarts.
 
 ### How it works:
 - On bot startup, checks token age from `.ttlock-token-info.json`
-- If token is 83+ days old, automatically refreshes it
+- If token is 79+ days old, automatically refreshes it
 - Updates `.env` file with new token
 - Logs refresh activity to console
 
 ### No action needed!
-Just restart your bot periodically (which happens automatically on Railway deployments).
+A scheduled check runs every 10 days, so no manual restart is required.
 
 ---
 
@@ -38,10 +38,10 @@ node auto-refresh-ttlock-token.js
 ```
 
 ### What it does:
-- ✅ Checks if token needs refresh (7-day threshold)
+- ✅ Checks if token needs refresh (11-day threshold)
 - ✅ Only refreshes if needed (safe to run repeatedly)
 - ✅ Updates local `.env` file automatically
-- ✅ Provides Railway command for production update
+- ✅ Writes the new token to Google Sheets (no Railway change needed)
 - ✅ Creates/updates `.ttlock-token-info.json` tracking file
 
 ### Output example:
@@ -72,7 +72,7 @@ This creates a cron job that runs **daily at 2:00 AM** and checks if the token n
 ### Features:
 - Runs daily automatically
 - Logs to `logs/token-refresh.log`
-- Only refreshes when needed (within 7 days of expiry)
+- Only refreshes when needed (within 11 days of expiry)
 - Safe to run even if token is valid
 
 ### Manage cron jobs:
@@ -109,16 +109,27 @@ The system uses `.ttlock-token-info.json` to track when the token was last refre
 
 ## 🚀 Railway Deployment
 
-After automatic token refresh, you need to update Railway:
+**Nothing writes back to Railway.** A refresh updates Google Sheets only; the
+bot reads its token from the sheet at runtime, so no Railway change is needed
+after a refresh.
 
-### Manual update:
+Railway must have `TTLOCK_CLIENT_ID` and `TTLOCK_CLIENT_SECRET`. These are read
+on every call and the refresh cannot run without them.
+
+`TTLOCK_ACCESS_TOKEN` is an **optional emergency snapshot**, used only if the
+sheet is unreachable on a cold start. It is never auto-updated, so it goes stale
+within 90 days — treat it as a backstop, not a source of truth.
+
+> ⚠️ **Do not set `TTLOCK_REFRESH_TOKEN` in Railway.** TTLock returns a *new*
+> refresh token on every refresh and it is saved to the sheet. A frozen env copy
+> would keep replaying an already-rotated token and eventually break the refresh
+> chain. `refreshToken()` reads the sheet first for exactly this reason.
+
+### If the sheet is ever lost
+Regenerate tokens and reseed the sheet:
 ```bash
-railway variables --set TTLOCK_ACCESS_TOKEN="your_new_token"
-railway variables --set TTLOCK_REFRESH_TOKEN="your_new_refresh_token"
+node get-ttlock-token-simple.js
 ```
-
-### Automated update (coming soon):
-You could integrate Railway CLI into the refresh script to automatically update production.
 
 ---
 
@@ -169,25 +180,30 @@ npm start
 
 ## ⚙️ Configuration
 
-Edit credentials in the scripts if needed:
+**Never hardcode account credentials in these scripts or in this file.** The
+refresh flow uses the `refresh_token` grant and needs only `TTLOCK_CLIENT_ID`
+and `TTLOCK_CLIENT_SECRET`, both read from the environment. There is no reason
+for the TTLock account username or password to appear anywhere in the repo.
+
+Tuning constants (`ttlock-token-checker.js`):
 
 ```javascript
-const USERNAME = 'rashmi.agrawal0905@gmail.com';
-const PASSWORD = 'Geet@@300322';
-const REFRESH_THRESHOLD_DAYS = 7;  // Refresh if < 7 days until expiry
-const TOKEN_VALIDITY_DAYS = 90;    // TTLock tokens valid for 90 days
+const REFRESH_THRESHOLD_DAYS = 11; // refresh once the token is 79+ days old
+const TOKEN_VALIDITY_DAYS = 90;    // TTLock tokens are valid for 90 days
 ```
+
+Optional environment override (`ttlock-integration.js`):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TTLOCK_TOKEN_CACHE_TTL_MS` | `3600000` (1 hour) | How long a running process may serve a cached token before re-reading the sheet |
 
 ---
 
 ## 🎉 Summary
 
-**You're all set!** Your bot now automatically manages token refresh.
-
-- ✅ Auto-check on every bot startup
+- ✅ Auto-check on every bot startup, plus a scheduled check every 10 days
 - ✅ Manual refresh script available
-- ✅ Cron job option for servers
-- ✅ Token expires in 90 days
-- ✅ Auto-refresh at 83 days (7-day buffer)
-
-No more expired token errors! 🚀
+- ✅ Token is valid 90 days; auto-refresh fires at **79 days** (11-day buffer)
+- ✅ Google Sheets is the single source of truth for tokens
+- ✅ A rotated token is picked up within an hour, without a redeploy
