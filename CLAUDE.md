@@ -79,12 +79,42 @@ The booking is created **from the webhook**, not from the chat flow.
 `.env` locally (gitignored), Railway service variables in production. **They are
 not in sync** — see Gotchas.
 
-Required: `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID`, `RAZORPAY_KEY_ID`,
-`RAZORPAY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `WEBHOOK_BASE_URL`,
-`GOOGLE_CREDENTIALS` (Railway only), `TTLOCK_CLIENT_ID`, `TTLOCK_CLIENT_SECRET`.
+Audited 2026-09-01 by comparing every `process.env.*` read in the code against
+the Railway service variables. The only dynamic lookup is a startup check over a
+hardcoded list (`index.js:612`), so this audit is complete.
 
-Optional: `TTLOCK_ACCESS_TOKEN` (emergency fallback only),
-`TTLOCK_TOKEN_CACHE_TTL_MS` (default 3600000).
+**Required:**
+
+| Variable | Notes |
+|---|---|
+| `WHATSAPP_TOKEN`, `PHONE_NUMBER_ID` | WhatsApp Business API |
+| `WEBHOOK_BASE_URL` | Public base for payment redirects |
+| `RAZORPAY_KEY_ID`, `RAZORPAY_SECRET` | Payment links |
+| `RAZORPAY_WEBHOOK_SECRET` | HMAC verification of the payment webhook |
+| `GOOGLE_CREDENTIALS` | Railway only; the service-account JSON. Locally this is the `credentials.json` file instead |
+| `TTLOCK_CLIENT_ID`, `TTLOCK_CLIENT_SECRET` | Read on every TTLock call; the refresh cannot run without them |
+
+**Optional:**
+
+| Variable | Notes |
+|---|---|
+| `TTLOCK_ACCESS_TOKEN` | Emergency snapshot, used only if the sheet is unreachable on a cold start. Goes stale — see Gotchas |
+| `TTLOCK_REFRESH_TOKEN` | ⚠️ **Do not set in Railway** — see Gotchas |
+| `TTLOCK_TOKEN_CACHE_TTL_MS` | Default `3600000` (1 hour) |
+| `PORT`, `NODE_ENV` | Platform-supplied |
+
+**Needed only for break-glass recovery** — see Gotchas, currently unset:
+`TTLOCK_USERNAME`, `TTLOCK_PASSWORD`.
+
+**Dead — set in Railway, read by nothing.** Safe to delete:
+
+| Variable | Why it is dead |
+|---|---|
+| `ENABLE_UPI_INTENT` | Its only reader was `upi-payments.js`, in the deleted branch folder |
+| `MERCHANT_NAME`, `MERCHANT_VPA` | Same abandoned WhatsApp-payments spike |
+| `WHATSAPP_PAYMENT_CONFIG` | Same |
+| `MONGODB_URI` | No MongoDB driver in `package.json` at all; nothing could read it |
+| `TTLOCK_API_REGION` | **Looks live but is inert.** The API base and its two fallbacks are hardcoded constants in `ttlock-integration.js:13` and `:101-104`. Setting this changes nothing |
 
 ---
 
@@ -159,6 +189,18 @@ it dies ~90 days after you paste it. Backstop, not a source of truth.
 laptop. Any script reading `process.env.TTLOCK_ACCESS_TOKEN` directly —
 `test-ttlock.js` does — will report `invalid token` while production is perfectly
 healthy. Test against the sheet token, not `.env`.
+
+**The break-glass token recovery is currently broken.** `get-ttlock-token-simple.js`
+is the documented way to regenerate tokens from scratch if `TTLock_Config` is ever
+lost. It reads `TTLOCK_USERNAME` and `TTLOCK_PASSWORD` (`:12-13`), and **neither is
+set in Railway or in the local `.env`** — so it exits immediately. You would only
+discover this at the moment you needed it. Setting them requires the TTLock account
+password, which is knowingly unrotated (see the accepted-risk note below). Everything
+else recovers on its own; this is the one path that does not.
+
+**`TTLOCK_API_REGION` does nothing.** It is set in Railway and reads like the
+region switch, but the API base and both fallbacks are hardcoded constants
+(`ttlock-integration.js:13`, `:101-104`). To change region, edit the code.
 
 **`.ttlock-token-info.json` is stale and misleading.** It reads `2026-02-23`
 (~190 days old). It is only a fallback for when the sheet read fails, and it will
@@ -256,7 +298,7 @@ Removed:
 |---|---|
 | `.ttlock-token-info.json` | Stale by ~190 days but still the fallback when the sheet read fails. Gitignored, local-only. Left in place. |
 | `test-pin-generation.js` | ⚠️ creates real passcodes on a real lock. Kept — be aware before running. |
-| `ENABLE_UPI_INTENT`, `MONGODB_URI` (Railway) | Referenced by no code. Safe to delete from the Railway dashboard. |
+| Six dead Railway variables | `ENABLE_UPI_INTENT`, `MERCHANT_NAME`, `MERCHANT_VPA`, `WHATSAPP_PAYMENT_CONFIG`, `MONGODB_URI`, `TTLOCK_API_REGION`. Referenced by no code — full audit in §2. Safe to delete from the Railway dashboard; can only be done there, not from this repo. |
 
 ---
 
