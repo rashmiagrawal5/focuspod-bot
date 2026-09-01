@@ -319,104 +319,6 @@ async function updateFirstBookingStatus(phone, bookingDate, slotDuration) {
   }
 }
 
-// Add booking record to Booking sheet with TTLock PIN support
-async function addBookingRecord(bookingData) {
-  try {
-    const sheets = await getSheetClient();
-    const BOOKING_SHEET = 'Booking';
-
-    const {
-      transactionId,
-      transactionDate,
-      transactionTime,
-      transactionAmount,
-      bookingDate,
-      bookedSlotDuration,
-      slotStartTime,
-      slotEndTime,
-      assignedLockPin,
-      userId,
-      podId,
-      societyId,
-      keyboardPwdId,  // NEW: TTLock PIN ID for tracking
-      pinStatus       // NEW: PIN status (active/expired/fallback_default/failed)
-    } = bookingData;
-
-    console.log(`🔄 Adding booking record for user ${userId}`);
-    console.log(`🔐 PIN: ${assignedLockPin}, Status: ${pinStatus}, PWD ID: ${keyboardPwdId}`);
-
-    await sheets.spreadsheets.values.append({
-      spreadsheetId: SPREADSHEET_ID,
-      range: `${BOOKING_SHEET}!A2`,
-      valueInputOption: 'USER_ENTERED',
-      insertDataOption: 'INSERT_ROWS',
-      resource: {
-        values: [[
-          transactionId,
-          transactionDate,
-          transactionTime,
-          transactionAmount,
-          bookingDate,
-          bookedSlotDuration,
-          slotStartTime,
-          slotEndTime,
-          assignedLockPin,
-          userId,
-          podId,
-          societyId,
-          keyboardPwdId || '',  // NEW: Store TTLock PIN ID
-          pinStatus || 'unknown' // NEW: Store PIN status
-        ]],
-      },
-    });
-
-    console.log(`✅ Booking record added successfully with TTLock data`);
-    return true;
-
-  } catch (error) {
-    console.error('❌ Error adding booking record:', error);
-    throw error;
-  }
-}
-
-// NEW: Get lock ID from Society_Pod sheet
-async function getLockIdForPod(societyId, podId) {
-  try {
-    const sheets = await getSheetClient();
-    const res = await sheets.spreadsheets.values.get({
-      spreadsheetId: SPREADSHEET_ID,
-      range: 'Society_Pod!A2:G', // Include LockDeviceId column
-    });
-
-    const rows = res.data.values || [];
-    console.log(`🔍 Looking for lock ID - Society: ${societyId}, Pod: ${podId}`);
-    console.log(`📊 Found ${rows.length} rows in Society_Pod sheet`);
-    
-    for (const row of rows) {
-      const [rowSocietyId, societyName, rowPodId, podName, podAddress, lockDeviceId, defaultLockPin] = row;
-      
-      console.log(`🔎 Checking row: Society=${rowSocietyId}, Pod=${rowPodId}, Lock=${lockDeviceId}`);
-      
-      if (rowSocietyId === societyId && rowPodId === podId) {
-        console.log(`✅ Found lock ID for ${societyId}/${podId}: ${lockDeviceId}`);
-        return {
-          lockId: lockDeviceId,
-          defaultPin: defaultLockPin,
-          podName: podName,
-          podAddress: podAddress
-        };
-      }
-    }
-
-    console.log(`❌ No lock ID found for ${societyId}/${podId}`);
-    return null;
-
-  } catch (error) {
-    console.error('❌ Error getting lock ID:', error);
-    throw error;
-  }
-}
-
 // Generate transaction ID
 function generateTransactionId() {
   const timestamp = Date.now();
@@ -675,12 +577,10 @@ module.exports = {
   updateUserSociety,
   getSocieties,
   updateFirstBookingStatus,
-  addBookingRecord,
   generateTransactionId,
   generateLockPin,
   getPricing,              // NEW: Export pricing functions
   getPriceForDuration,     // NEW: Export pricing functions
-  getLockIdForPod,          // NEW: Export lock ID lookup
   logSupportRequest,
   logError,
   isFirstFreeBookingEnabled, // NEW: Settings-based config
