@@ -143,18 +143,34 @@ last-known-good fallback ahead of the env snapshot, fast-fail with a specific
 message when no token exists, per-region `errcode`/`errmsg` preserved, and
 self-heal on `10003`.
 
-**Not yet confirmed in production.** Every branch was verified against the live
-API and with the sheet stubbed, but no real booking has run a PIN through the new
-code. First real booking is the confirmation. The proof the cache fix works will
-be a `🔄 TTLock token rotated` log around **2026-10-21** with no redeploy.
+**Confirmed in production (checked 2026-12-08).** Every booking since the fix got a
+real passcode (`PINStatus = active`, `KeyboardPwdId` set): Sep 1, 13, 20, 27 and
+Nov 13 — the last one on the newly refreshed token. The only `fallback_default`
+rows are the two pre-fix ones (Aug 17, Aug 28). No TTLock errors in `Error_Logs`
+after the 2026-09-01 `VERIFY-TEST` runs (those `-2018 Permission Denied` rows are
+deliberate tests, not incidents).
+
+*Superseded:* this section previously said "Not yet confirmed in production" and
+predicted the rotation log around 2026-10-21. The rotation actually happened on
+**2026-10-31** — see the timing gotcha below.
+
+**Open oddity:** the Sep 20 booking's PIN is 8 digits (`55696160`); others are
+6 (or 5 where Sheets dropped a leading zero). Not investigated.
 
 ### Token lifecycle
 
-- TTLock access tokens last **90 days**. Current one: refreshed 2026-08-03,
-  expires ~2026-11-01.
+- TTLock access tokens last **90 days**. Current one: refreshed **2026-10-31**
+  (`TTLock_Config.LastRefresh`), expires **~2027-01-29**. Previous one: 2026-08-03.
 - Auto-refresh fires at **79 days** (11-day buffer) — `sheets.js:557`.
 - Triggered on startup and by a 10-day `setInterval` in `index.js:573-584`.
 - The refresh writes to `TTLock_Config` **only**. Nothing writes back to Railway.
+- **The 11-day buffer is not 11 days in practice.** The check runs on startup and
+  then every 10 days, and the interval restarts on every deploy. So the refresh
+  can land anywhere from day 79 to ~day 89. In the Aug→Oct cycle it landed on
+  day 89, **about one day before expiry**. Next window: due ~2027-01-18, could
+  slip to ~2027-01-28. If `LastRefresh` hasn't moved by ~2027-01-25, refresh
+  manually (`node auto-refresh-ttlock-token.js` with the sheet reachable).
+  Proposed fix (not applied): make the interval daily.
 
 ---
 
